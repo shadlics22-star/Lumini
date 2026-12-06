@@ -119,6 +119,7 @@
     }
 
     const seenEans = new Map();
+    const batchOwners = new Map();
     data.products.forEach((product, index) => {
       const path = `backup.products[${index}]`;
       if (!isRecord(product)) throw new Error(`Produto inválido em ${path}.`);
@@ -140,10 +141,16 @@
       }
       for (const key of ['minStock', 'masterQty']) requireNonNegativeInteger(product, key, path, true);
       ensureUnique(product.batches.filter(batch => isRecord(batch) && typeof batch.id === 'string' && batch.id), `${path}.batches`);
+      let productTotal = 0;
       product.batches.forEach((batch, batchIndex) => {
         const batchPath = `${path}.batches[${batchIndex}]`;
         if (!isRecord(batch)) throw new Error(`Lote inválido em ${batchPath}.`);
         requireNonNegativeInteger(batch, 'qty', batchPath);
+        if (batch.qty > Number.MAX_SAFE_INTEGER - productTotal) {
+          throw new Error(`Total de estoque do produto excede o limite seguro em ${path}.batches.`);
+        }
+        productTotal += batch.qty;
+        if (typeof batch.id === 'string' && batch.id) batchOwners.set(batch.id, product.id);
         for (const key of ['id', 'lot', 'expiry', 'location']) requireString(batch, key, batchPath, true);
         if (batch.expiry !== undefined && batch.expiry !== null && !validExpiry(batch.expiry)) {
           throw new Error(`Validade inválida em ${batchPath}.expiry; use YYYY-MM-DD válido ou deixe vazio.`);
@@ -154,6 +161,7 @@
       });
     });
     ensureUnique(data.products, 'backup.products');
+    const productIds = new Set(data.products.map(product => product.id));
     // Batch IDs are referenced by movement history and therefore share one global namespace.
     ensureUnique(data.products.flatMap(product => product.batches)
       .filter(batch => isRecord(batch) && typeof batch.id === 'string' && batch.id), 'backup.products.batches');
@@ -185,8 +193,23 @@
       for (const key of ['id', 'sku', 'type', 'lot', 'batchId', 'operator', 'note', 'at']) requireString(item, key, path, true);
       requireNonNegativeInteger(item, 'qty', path, true);
       requireSignedInteger(item, 'delta', path, true);
+      // Older records may omit either field; when both exist, qty is the absolute
+      // quantity moved and delta is the signed stock change used by the app.
+      if (item.qty !== undefined && item.qty !== null && item.delta !== undefined && item.delta !== null && item.qty !== Math.abs(item.delta)) {
+        throw new Error(`Quantidade e diferença incompatíveis em ${path}.`);
+      }
+      if (item.delta !== undefined && item.delta !== null &&
+          ((item.type === 'entrada' && item.delta < 0) || (item.type === 'saída' && item.delta > 0))) {
+        throw new Error(`Sinal da diferença incompatível com o tipo em ${path}.`);
+      }
+      // Keep references to deleted products/lots. Only a live product plus a live
+      // batch ID is conclusive enough to detect a cross-product reference.
+      if (typeof item.batchId === 'string' && item.batchId && batchOwners.has(item.batchId) &&
+          batchOwners.get(item.batchId) !== item.productId && productIds.has(item.productId)) {
+        throw new Error(`Lote ${path}.batchId pertence a outro produto.`);
+      }
       // Movements and batch references are permanent history: deleting a product or lot
-      // intentionally does not delete its old movement records.
+      // intentionally does not delete their old movement records.
     });
     ensureUnique(data.movements.filter(item => isRecord(item) && typeof item.id === 'string'), 'backup.movements');
 
@@ -218,6 +241,12 @@
         requireNonNegativeInteger(count, 'recorded', countPath);
         requireNonNegativeInteger(count, 'counted', countPath);
         requireSignedInteger(count, 'difference', countPath);
+        const expectedDifference = count.counted >= count.recorded
+          ? count.counted - count.recorded
+          : -(count.recorded - count.counted);
+        if (count.difference !== expectedDifference) {
+          throw new Error(`Diferença de conferência incompatível em ${countPath}.`);
+        }
       });
     });
     ensureUnique(data.counts.filter(item => isRecord(item) && typeof item.id === 'string'), 'backup.counts');
@@ -233,10 +262,12 @@
       else prepared[key] = data[key] === undefined ? JSON.parse(JSON.stringify(defaults[key])) : JSON.parse(JSON.stringify(data[key]));
     }
     // Nulls in known optional fields are treated like omitted values; older exports may contain them.
-    // Reserve every supplied ID before generating any legacy ID so an early missing ID
-    // cannot take an ID that appears later in the backup (including another product).
-    const usedBatchIds = new Set(prepared.products.flatMap(product => product.batches)
-      .map(batch => batch.id).filter(id => typeof id === 'string' && id));
+    // Reserve supplied batch IDs and historical references before generating any
+    // legacy ID. Otherwise an old orphan batchId could accidentally become a live ID.
+    const usedBatchIds = new Set([
+      ...prepared.products.flatMap(product => product.batches.map(batch => batch.id)),
+      ...prepared.movements.map(movement => movement?.batchId)
+    ].filter(id => typeof id === 'string' && id));
     const allocateLegacyBatchId = (productIndex, batchIndex) => {
       const base = `legacy-batch-${productIndex}-${batchIndex}`;
       let candidate = base, suffix = 1;
@@ -282,34 +313,129 @@
     return prepared;
   }
 
-  function commitBackup(data, keys, defaults, dataVersion, storage) {
-    const prepared = prepareBackup(data, keys, defaults, dataVersion);
-    const before = {};
-    // Snapshot completo antes da primeira escrita; erro de leitura não pode deixar restauração parcial.
-    for (const key of keys) before[key] = storage.getItem(key);
-    const written = [];
+  function readSnapshot(keys, storage) {
+    return Object.fromEntries(keys.map(key => [key, storage.getItem(key)]));
+  }
+
+  function snapshotMatches(left, right, keys) {
+    return keys.every(key => left[key] === right[key]);
+  }
+
+  // Remove keys as a guarded multi-key operation. Rollback only writes while the
+  // complete observed state still matches this operation's own last write.
+  function removeKeysSafely(keys, storage, snapshotKeys = keys) {
+    const before = readSnapshot(snapshotKeys, storage);
+    let expected = { ...before };
+    const changed = [];
+    const readCurrent = () => readSnapshot(snapshotKeys, storage);
     try {
       for (const key of keys) {
+        let current = readCurrent();
+        if (!snapshotMatches(current, expected, snapshotKeys)) throw new Error('O armazenamento mudou durante a limpeza.');
+        if (before[key] === null) continue;
+        try {
+          storage.removeItem(key);
+        } catch (error) {
+          // Some storage shims/browser failures can throw after applying the removal.
+          current = readCurrent();
+          if (snapshotMatches(current, expected, snapshotKeys)) throw error;
+          const onlyTargetChanged = snapshotKeys.every(other => other === key || current[other] === expected[other]);
+          if (onlyTargetChanged && current[key] === null) {
+            changed.push(key);
+            expected = current;
+          }
+          throw error;
+        }
+        current = readCurrent();
+        if (!snapshotKeys.every(other => other === key || current[other] === expected[other]) || current[key] !== null) {
+          // Record only a removal whose result is observable and attributable to this operation.
+          if (current[key] === null && snapshotKeys.every(other => other === key || current[other] === expected[other])) {
+            changed.push(key);
+            expected = current;
+          }
+          throw new Error('Não foi possível confirmar a remoção sem conflito.');
+        }
+        changed.push(key);
+        expected = current;
+      }
+      return { ok: true, rollbackComplete: true, changed: [...changed], error: null };
+    } catch (error) {
+      let rollbackComplete = true;
+      for (const key of changed.slice().reverse()) {
+        try {
+          const current = readCurrent();
+          if (!snapshotMatches(current, expected, snapshotKeys) || current[key] !== null) {
+            rollbackComplete = false;
+            continue;
+          }
+          storage.setItem(key, before[key]);
+          const after = readCurrent();
+          if (after[key] !== before[key] || !snapshotKeys.every(other => other === key || after[other] === expected[other])) {
+            rollbackComplete = false;
+            continue;
+          }
+          expected = after;
+        } catch (_) {
+          rollbackComplete = false;
+        }
+      }
+      try {
+        const finalState = readCurrent();
+        rollbackComplete = snapshotMatches(finalState, before, snapshotKeys);
+      } catch (_) { rollbackComplete = false; }
+      return { ok: false, rollbackComplete, changed: [...changed], error };
+    }
+  }
+
+  function commitBackup(data, keys, defaults, dataVersion, storage) {
+    const prepared = prepareBackup(data, keys, defaults, dataVersion);
+    const before = readSnapshot(keys, storage);
+    let expected = { ...before };
+    const attempted = [];
+    try {
+      for (const key of keys) {
+        const current = readSnapshot(keys, storage);
+        if (!snapshotMatches(current, expected, keys)) throw new Error('O armazenamento mudou durante a restauração; operação interrompida.');
         const value = JSON.stringify(prepared[key]);
-        storage.setItem(key, value);
-        written.push({key, value});
+        attempted.push({ key, value });
+        try {
+          storage.setItem(key, value);
+        } catch (error) {
+          const afterFailure = readSnapshot(keys, storage);
+          if (keys.every(other => other === key || afterFailure[other] === expected[other]) && afterFailure[key] === value) expected = afterFailure;
+          throw error;
+        }
+        const after = readSnapshot(keys, storage);
+        if (!keys.every(other => other === key || after[other] === expected[other]) || after[key] !== value) {
+          // Do not adopt an unexpected target/other-key change as our own write.
+          throw new Error('O armazenamento mudou durante a restauração; operação interrompida.');
+        }
+        expected = after;
       }
     } catch (error) {
       let rollbackFailed = false;
-      for (const {key, value} of written.reverse()) {
+      for (const { key, value } of attempted.reverse()) {
         try {
-          if (storage.getItem(key) !== value) { rollbackFailed = true; continue; }
+          const current = readSnapshot(keys, storage);
+          if (!snapshotMatches(current, expected, keys)) { rollbackFailed = true; continue; }
+          if (current[key] === before[key]) continue;
+          if (current[key] !== value) { rollbackFailed = true; continue; }
           if (before[key] === null) storage.removeItem(key);
           else storage.setItem(key, before[key]);
+          const after = readSnapshot(keys, storage);
+          if (after[key] !== before[key] || !keys.every(other => other === key || after[other] === expected[other])) rollbackFailed = true;
+          else expected = after;
         } catch (_) { rollbackFailed = true; }
       }
-      if (rollbackFailed) error.message += ' A recuperação automática do armazenamento também falhou.';
+      try { rollbackFailed = !snapshotMatches(readSnapshot(keys, storage), before, keys); }
+      catch (_) { rollbackFailed = true; }
+      if (rollbackFailed) error.message += ' A recuperação automática do armazenamento também falhou; confira os dados antes de continuar.';
       throw error;
     }
     return prepared;
   }
 
-  const api = { escapeHTML, normalizeEan, validEan, validExpiry, eanKey, equivalentEan, validateBackup, prepareBackup, commitBackup };
+  const api = { escapeHTML, normalizeEan, validEan, validExpiry, eanKey, equivalentEan, validateBackup, prepareBackup, commitBackup, removeKeysSafely };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.LuminaBackupSecurity = api;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

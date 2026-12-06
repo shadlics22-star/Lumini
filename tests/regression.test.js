@@ -8,6 +8,7 @@ const vm = require('node:vm');
 
 function makeHarness(options = {}) {
   const alerts = [];
+  const downloads = [];
   const elements = new Map();
   const makeElement = (id, extra = {}) => ({ id, innerHTML: '', textContent: '', value: '', addEventListener() {}, ...extra });
   elements.set('#pageTitle', makeElement('pageTitle'));
@@ -32,7 +33,7 @@ function makeHarness(options = {}) {
     querySelector(selector) { return elements.get(selector) || null; },
     querySelectorAll(selector) { return queryResults.get(selector) || []; },
     addEventListener() {},
-    createElement() { return makeElement('created'); },
+    createElement() { const el=makeElement('created');el.click=()=>downloads.push({name:el.download,text:el.href?.parts?.join('')||''});return el; },
   };
   const window = { addEventListener() {}, LuminaBackupSecurity: require('../backup-security.js') };
   class TestFormData {
@@ -51,6 +52,9 @@ function makeHarness(options = {}) {
       removeItem(key) { storage.delete(key); },
     },
     FormData: TestFormData,
+    Blob: class TestBlob { constructor(parts) { this.parts=parts; } },
+    URL: { createObjectURL(blob) { return blob; }, revokeObjectURL() {} },
+    setTimeout() {},
     alert(message) { alerts.push(String(message)); },
     console,
     Date: DateImpl,
@@ -76,12 +80,13 @@ function makeHarness(options = {}) {
       lookup(...args) { return withStorageLock(() => lookup(...args)); },
       auditLookup(...args) { return withStorageLock(() => auditLookup(...args)); },
       withStorageLock,
-      openMovement, total, movementRows, dashboard, today,
+      openMovement, total, movementRows, dashboard, today, csvCell, exportInventory, exportMovements, exportBackup,
       allocateByOrder, orderedBatches, movementBatchOptions, movementBatchHint,
       setProducts(products) { db.products = products; },
       setMovements(movements) { db.movements = movements; },
       products() { return db.products; },
       movements() { return db.movements; },
+      audit() { return db.audit; },
       setProductForm(form) { document.querySelector = selector => selector === '#productForm' ? form : elements.get(selector) || null; },
       setMovementForm(form) { document.querySelector = selector => selector === '#movementForm' ? form : elements.get(selector) || null; },
       setCountInputs(inputs) { queryResults.set('.count-qty', inputs); },
@@ -90,7 +95,7 @@ function makeHarness(options = {}) {
     };
   })();`);
   vm.runInNewContext(source, context, { filename: sourcePath });
-  return { app: context.__test, alerts, storage };
+  return { app: context.__test, alerts, storage, downloads };
 }
 
 function product(batches, ean = '12345678') {

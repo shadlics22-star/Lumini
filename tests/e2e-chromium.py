@@ -46,9 +46,10 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 base = f"http://127.0.0.1:{server.server_port}/tests/e2e-runner.html"
 failures = []
 REPETITIONS = 3
+MODES = ("inventory", "concurrency", "recovery", "count-corrupt", "legacy-count")
 try:
     for repetition in range(1, REPETITIONS + 1):
-        for mode in ("inventory", "concurrency"):
+        for mode in MODES:
             with tempfile.TemporaryDirectory(prefix="lumina-chromium-") as profile:
                 command = [CHROMIUM, "--headless", "--disable-gpu", "--no-sandbox",
                            "--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check",
@@ -75,4 +76,4 @@ finally:
 
 if failures:
     raise SystemExit("\n".join(failures))
-print(f"All {REPETITIONS * 2} Chromium E2E runs passed.")
+print(f"All {REPETITIONS * len(MODES)} Chromium E2E runs passed.")

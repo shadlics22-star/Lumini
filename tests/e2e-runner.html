@@ -19,14 +19,17 @@
     lumina_products: [{id:'p1',description:'E2E product',sku:'E2E',ean:'12345678',masterEan:'',masterQty:0,clientId:'',location:'A',unit:'un.',minStock:0,batches}],
     lumina_movements: [], lumina_clients: [], lumina_operators: [],
     lumina_settings: {operator:''}, lumina_requests: [], lumina_audit: [], lumina_counts: [],
-    lumina_metadata: {version:3}
+    lumina_metadata: {version:mode === 'recovery' ? 2 : 3}
   };
   let releaseGate;
   try {
-    if (!['inventory','concurrency'].includes(mode)) throw new Error(`Unknown mode: ${mode}`);
+    if (!['inventory','concurrency','recovery','count-corrupt','legacy-count'].includes(mode)) throw new Error(`Unknown mode: ${mode}`);
     if (!navigator.locks || typeof navigator.locks.request !== 'function') throw new Error('Web Locks API unavailable');
     localStorage.clear();
     for (const [key,value] of Object.entries(keys)) localStorage.setItem(key, JSON.stringify(value));
+    if (mode === 'recovery') localStorage.setItem('lumina_products','[null]');
+    if (mode === 'count-corrupt') localStorage.setItem('lumina_counts','[{}]');
+    if (mode === 'legacy-count') localStorage.setItem('lumina_counts',JSON.stringify([{id:'legacy-count',at:'2026-01-01T00:00:00.000Z',items:[]}]));
 
     const count = mode === 'concurrency' ? 2 : 1;
     const frames = Array.from({length:count}, () => document.createElement('iframe'));
@@ -94,7 +97,13 @@
       if (records[0].status === 'rejected') throw new Error(`Web Lock request rejected: ${records[0].error}`);
     };
 
-    if (mode === 'inventory') {
+    if (mode === 'legacy-count') {
+      const win=windows[0],doc=win.document;
+      if(doc.querySelector('#pageTitle').textContent!=='Dashboard')throw new Error('legacy count without optional metadata should not enter recovery');
+      doc.querySelector('[data-view="count"]').click();
+      if(!doc.querySelector('#pageTitle').textContent.includes('Conferência')||!doc.querySelector('#app').textContent.includes('2026'))throw new Error('legacy count did not render on the count page');
+      output.textContent='E2E_RESULT: PASS legacy count with empty items remains compatible';
+    } else if (mode === 'inventory') {
       const form = prepare(windows[0]);
       const writes = watchWrites(windows[0]);
       form.elements.batchId.value = 'expired';
@@ -123,6 +132,30 @@
       if (saved[0].qty !== 0 || saved[1].qty !== 0) throw new Error(`automatic array-order allocation mismatch: ${JSON.stringify(saved)}`);
       if (history.length !== 3 || history.filter(row => row.batchId === 'first').length !== 1 || history.filter(row => row.batchId === 'expired').length !== 2) throw new Error(`movement history lost batch identity: ${JSON.stringify(history)}`);
       output.textContent = 'E2E_RESULT: PASS manual expired lot + automatic stored order';
+    } else if (mode === 'recovery' || mode === 'count-corrupt') {
+      const win=windows[0],doc=win.document;
+      const corruptKey=mode==='recovery'?'lumina_products':'lumina_counts';
+      const corruptRaw=mode==='recovery'?'[null]':'[{}]';
+      if(!doc.querySelector('#pageTitle').textContent.includes('Recuperação de dados'))throw new Error('structurally corrupt startup did not enter recovery mode');
+      if(localStorage.getItem(corruptKey)!==corruptRaw)throw new Error('startup recovery modified corrupt storage');
+      if(mode==='recovery'&&localStorage.getItem('lumina_metadata')!==JSON.stringify({version:2}))throw new Error('migration ran while products were in recovery');
+      let rawBlob=null;const create=win.URL.createObjectURL;win.URL.createObjectURL=function(blob){rawBlob=blob;return create.call(this,blob);};
+      doc.querySelector('[data-action="recovery-export-raw"]').click();
+      await waitFor('raw-copy download blob',()=>rawBlob);
+      const raw=JSON.parse(await rawBlob.text());
+      if(raw.keys[corruptKey]!==corruptRaw||Object.keys(raw.keys).length!==9)throw new Error('raw export did not preserve all exact Lumina key values');
+      let acquired=false,release;const gate=new Promise(resolve=>release=resolve),lockReady=new Promise(resolve=>{const poll=()=>acquired?resolve():setTimeout(poll,10);poll();});
+      const blocker=navigator.locks.request(LOCK_NAME,{mode:'exclusive'},async()=>{acquired=true;await gate;});
+      await lockReady;
+      const records=watchWrites(win);
+      const backup={app:'Lumina Smart Storage',version:1,exportedAt:new Date().toISOString(),products:[],movements:[],clients:[],operators:[],settings:{operator:''},requests:[],audit:[],counts:[],metadata:{version:3}};
+      const input=doc.querySelector('#restoreFile'),transfer=new win.DataTransfer();transfer.items.add(new win.File([JSON.stringify(backup)],'valid.json',{type:'application/json'}));input.files=transfer.files;win.confirm=()=>true;input.dispatchEvent(new win.Event('change',{bubbles:true}));
+      await waitFor('restore queued on Web Lock',()=>records.length===1&&records[0].status==='pending');
+      if(localStorage.getItem(corruptKey)!==corruptRaw)throw new Error('backup wrote before obtaining lock');
+      release();await blocker;
+      await waitFor('validated backup restored through app',()=>localStorage.getItem('lumina_products')==='[]'&&doc.querySelector('#pageTitle').textContent!=='Recuperação de dados');
+      if(records[0].status!=='resolved')throw new Error(`restore lock status ${records[0].status}`);
+      output.textContent='E2E_RESULT: PASS corrupted startup preserved; exact raw export; validated restore waited for Web Lock';
     } else {
       const records = windows.map(watchWrites);
       const form = windows.map(prepare);
