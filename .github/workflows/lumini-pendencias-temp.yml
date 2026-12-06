@@ -1,0 +1,45 @@
+name: Publicação temporária das correções
+on:
+  push:
+    branches: ["melhorias/etapa-1-corrigida"]
+    paths: [".lumini-pendencias/READY"]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: melhorias/etapa-1-corrigida
+      - name: Montar e verificar arquivos
+        run: |
+          python3 - <<'PY'
+          import base64,hashlib,io,pathlib,tarfile
+          root=pathlib.Path('.')
+          packed=base64.b64decode(''.join(p.read_text() for p in sorted(root.glob('.lumini-pendencias/part-*.txt'))),validate=True)
+          assert hashlib.sha256(packed).hexdigest()=='0c514f331e00a372b538c53291e165cee669d3085453ad470f9e8faf0c2888c8'
+          expected={'CONCURRENCY.md': '383671a424396c0d07c78fbfff5e8220fda1a8718a1bfd3d7107996296dd90e4', 'backup-security.js': 'c11b5bde571b20950f808573d57b058343c288ae65add17a574301f561f57a38', 'script.js': '6b8c8e54abc99b537b64bc9283558c65966ca68d24e4de6b1dc7472c59bf6db6', 'tests/backup-history-integrity.test.js': '6e77f6045ca790a26308481a31a97b941f9559e0522b34312ec4217fb5269410', 'tests/e2e-chromium.py': '7290b1eb7794eded0ed5f93cf4d9021e7b046fa0485aaca540017488acd4c022', 'tests/e2e-runner.html': '02b292faaa2b8f2696ff6247f66ec61088ce5f6dfb15f4214fd48d15534a5797', 'tests/pend-report-fixes.test.js': 'c27cf27fcf18b5f4c39b8516a8703f3df684764a6c399c8f03aaa9caa2a8f484', 'tests/recovery-pending.test.js': 'bb49d7621379501b0a765db815a996db37e2cefcc4b31033e9028ace89c471ec', 'tests/regression.test.js': '40f852da0a8b529eba7f28922942b32dc26f297f6d52613f27ed20d448678437', 'tests/startup-recovery.test.js': '56725bae5a1946d8dbdc48d280bea1ce518346abf81ac445f82575c9e08b2cb5'}
+          with tarfile.open(fileobj=io.BytesIO(packed),mode='r:gz') as tar:
+              assert set(tar.getnames())==set(expected)
+              for name, checksum in expected.items():
+                  data=tar.extractfile(name).read()
+                  assert hashlib.sha256(data).hexdigest()==checksum
+                  path=root/name
+                  path.parent.mkdir(parents=True,exist_ok=True)
+                  path.write_bytes(data)
+          PY
+      - name: Testar
+        run: |
+          node --check script.js
+          node --check backup-security.js
+          node --test tests/*.test.js
+      - name: Publicar na branch de revisão
+        run: |
+          rm -rf .lumini-pendencias
+          rm .github/workflows/lumini-pendencias-temp.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -m 'Corrige recuperação, backup e integridade do estoque'
+          git push origin HEAD:refs/heads/melhorias/etapa-1-corrigida
