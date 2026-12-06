@@ -1,0 +1,45 @@
+name: Publicação temporária da etapa 1
+on:
+  push:
+    branches: ["melhorias/etapa-1-corrigida"]
+    paths: [".lumini-publish/READY"]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: melhorias/etapa-1-corrigida
+      - name: Verificar e montar arquivos
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, io, pathlib, tarfile
+          root=pathlib.Path('.')
+          packed=base64.b64decode(''.join(p.read_text() for p in sorted(root.glob('.lumini-publish/part-*.txt'))),validate=True)
+          assert hashlib.sha256(packed).hexdigest()=='6ea31ba09df6836913b8f13dfb7736d1b7042ea165547d30f018623689b32ddf'
+          expected={'script.js':'cded044e4f52105bc5417dd3d9a8588a1f7848ad80552a13acf79ba8644719a9','backup-security.js':'2c8b7a42250ef12cf6ad56474933e5bbd7a6e01f8429fecea029fc1f32c9ce6a','index.html':'176fc551cdc848741e94996ce3a4f82f45438224ffa58c003233221d4bebeeb8','tests/backup-security.test.js':'5b1030770ac7438fed868449bedda3afd83fbc9a8543eacbdaff050be97858fe','tests/backup-validation-cases.test.js':'43e3c1afb1c4940833276638b2727e2893ba3d9dcae13ef712f7c40f251477c8','tests/regression.test.js':'98908f996e42a7b9aa9b5fb2bdd2ef3f1342a54ff4f4e15cc0cd5a3239478e8e'}
+          with tarfile.open(fileobj=io.BytesIO(packed),mode='r:gz') as tar:
+              assert set(tar.getnames())==set(expected)
+              for name, checksum in expected.items():
+                  data=tar.extractfile(name).read()
+                  assert hashlib.sha256(data).hexdigest()==checksum
+                  path=root/name
+                  path.parent.mkdir(parents=True,exist_ok=True)
+                  path.write_bytes(data)
+          PY
+      - name: Testar correções
+        run: |
+          node --check script.js
+          node --check backup-security.js
+          node --test tests/*.test.js
+      - name: Publicar apenas na branch de revisão
+        run: |
+          rm -rf .lumini-publish
+          rm .github/workflows/lumini-publish-temporary.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -m 'Publica etapa 1 corrigida e testada'
+          git push origin HEAD:refs/heads/melhorias/etapa-1-corrigida
