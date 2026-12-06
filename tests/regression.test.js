@@ -6,7 +6,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-function makeHarness() {
+function makeHarness(options = {}) {
   const alerts = [];
   const elements = new Map();
   const makeElement = (id, extra = {}) => ({ id, innerHTML: '', textContent: '', value: '', addEventListener() {}, ...extra });
@@ -20,6 +20,11 @@ function makeHarness() {
   elements.set('#auditResult', makeElement('auditResult'));
   elements.set('#auditSearch', makeElement('auditSearch'));
   const storage = new Map();
+  if (options.products) storage.set('lumina_products', JSON.stringify(options.products));
+  const math = Object.create(Math);
+  let randomIndex = 0;
+  if (options.randomValues?.length) math.random = () => options.randomValues[Math.min(randomIndex++, options.randomValues.length - 1)];
+  const DateImpl = options.fixedNow === undefined ? Date : class extends Date { static now() { return options.fixedNow; } };
   const document = {
     querySelector(selector) { return elements.get(selector) || null; },
     querySelectorAll() { return []; },
@@ -43,8 +48,8 @@ function makeHarness() {
     FormData: TestFormData,
     alert(message) { alerts.push(String(message)); },
     console,
-    Date,
-    Math,
+    Date: DateImpl,
+    Math: math,
     JSON,
     Number,
     String,
@@ -59,12 +64,14 @@ function makeHarness() {
   assert.match(source, finalIife, 'script.js should end with its application IIFE');
   source = source.replace(finalIife, `
     globalThis.__test = {
-      normalizeEan, validEan, saveProduct, applyScannedCode, lookup, auditLookup,
+      normalizeEan, validEan, saveProduct, saveMovement, applyScannedCode, lookup, auditLookup,
       availableStock, movementRows, dashboard, today,
       setProducts(products) { db.products = products; },
       setMovements(movements) { db.movements = movements; },
       products() { return db.products; },
       setProductForm(form) { document.querySelector = selector => selector === '#productForm' ? form : elements.get(selector) || null; },
+      setMovementForm(form) { document.querySelector = selector => selector === '#movementForm' ? form : elements.get(selector) || null; },
+      setScanTarget(target) { scanTarget = target; },
       element(selector) { return elements.get(selector); },
     };
   })();`);
@@ -141,6 +148,89 @@ test('EAN: rejeita duplicidade após normalizar espaços em dados legados', () =
   }
 });
 
+test('EAN: bloqueia equivalência UPC-A/EAN-13 entre unitário, master e outros produtos', () => {
+  const duplicateCases = [
+    { existingEan: '0123456789012', proposedEan: '123456789012' },
+    { existingMasterEan: '0123456789012', proposedEan: '123456789012' },
+    { existingEan: '123456789012', proposedMasterEan: '0123456789012' },
+  ];
+  for (const entry of duplicateCases) {
+    const h = makeHarness();
+    const existing = product([]);
+    existing.ean = entry.existingEan || '87654321';
+    existing.masterEan = entry.existingMasterEan || '';
+    h.app.setProducts([existing]);
+    h.app.setProductForm(productForm(entry.proposedEan || '87654321', entry.proposedMasterEan || ''));
+    h.app.saveProduct();
+    assert.equal(h.app.products().length, 1);
+    assert.match(h.alerts[0], /EAN duplicado/);
+  }
+
+  const h = makeHarness();
+  h.app.setProductForm(productForm('123456789012', ' 0 123456789012 '));
+  h.app.saveProduct();
+  assert.equal(h.app.products().length, 0, 'unit and master UPC/EAN aliases must collide');
+  assert.match(h.alerts[0], /EAN duplicado/);
+});
+
+test('EAN: scanner mantém equivalência UPC-A/EAN-13 e classifica caixa master', () => {
+  const { app } = makeHarness();
+  const unit = product([]);
+  unit.ean = '123456789012';
+  app.setProducts([unit]);
+  assert.equal(app.lookup('0 123456789012')?.master, false);
+  assert.match(app.element('#scanResult').innerHTML, /Produto de teste/);
+
+  const master = product([]);
+  master.ean = '87654321';
+  master.masterEan = '123456789012';
+  app.setProducts([master]);
+  assert.equal(app.lookup('0123456789012')?.master, true);
+});
+
+test('EAN duplicado legado: todas as consultas falham fechadas, inclusive UPC/EAN equivalente', () => {
+  const first = product([]);
+  first.description = 'Produto A';
+  first.ean = '0123456789012';
+  const second = { ...product([]), id: 'p2', description: 'Produto B', ean: '123456789012' };
+  const { app, alerts } = makeHarness();
+  app.setProducts([first, second]);
+
+  assert.equal(app.lookup('0123456789012'), null);
+  assert.match(app.element('#scanResult').innerHTML, /duplicado.*Consulta bloqueada/i);
+  assert.doesNotMatch(app.element('#scanResult').innerHTML, /Produto A|Produto B/);
+  assert.equal(app.auditLookup('123456789012'), null);
+  assert.match(app.element('#auditResult').innerHTML, /duplicado.*Auditoria bloqueada/i);
+  assert.doesNotMatch(app.element('#auditResult').innerHTML, /Produto A|Produto B/);
+
+  app.setScanTarget({ countMode: true });
+  assert.equal(app.applyScannedCode('123456789012'), false);
+  assert.match(app.element('#scanResult').innerHTML, /duplicado.*Bipagem bloqueada/i);
+  app.setScanTarget({ countProduct: 'p1' });
+  assert.equal(app.applyScannedCode('123456789012'), false);
+  assert.match(alerts.at(-1), /EAN duplicado.*Leitura bloqueada/i);
+
+  const before = JSON.stringify(app.products());
+  const movementForm = {
+    reportValidity() { return true; },
+    fields: { productId: 'p1', qty: '1', type: 'entrada', batchId: '', newLot: '', expiry: '', location: '', operator: '', note: '', scannedEan: '123456789012' },
+  };
+  app.setMovementForm(movementForm);
+  app.saveMovement();
+  assert.match(alerts.at(-1), /EAN duplicado.*Movimentação bloqueada/i);
+  assert.equal(JSON.stringify(app.products()), before, 'ambiguous code must not change inventory');
+});
+
+test('EAN duplicado em campos do mesmo produto também é ambíguo', () => {
+  const sameProduct = product([]);
+  sameProduct.ean = '123456789012';
+  sameProduct.masterEan = '0123456789012';
+  const { app } = makeHarness();
+  app.setProducts([sameProduct]);
+  assert.equal(app.lookup('0123456789012'), null);
+  assert.match(app.element('#scanResult').innerHTML, /duplicado.*Consulta bloqueada/i);
+});
+
 test('EAN: leitura aceita espaços em branco, mas rejeita tamanho e caracteres inválidos', () => {
   const { app } = makeHarness();
   app.setProducts([product([])]);
@@ -196,4 +286,33 @@ test('histórico mostra sinal de ajustes sem alterar entradas e saídas', () => 
   const recent = app.dashboard();
   assert.match(recent, /<td>\+5<\/td>/);
   assert.match(recent, /<td>-3<\/td>/);
+});
+
+test('migração de lotes legados evita colisões com IDs existentes entre produtos', () => {
+  const fixedNow = 1700000000000;
+  const randomValues = [0.123456789, 0.23456789, 0.3456789];
+  const collidingId = `${fixedNow.toString(36)}-${randomValues[0].toString(36).slice(2, 8)}`;
+  const first = product([
+    { id: collidingId, lot: 'existente', qty: 1 },
+    { lot: 'legado 1', qty: 2 },
+  ]);
+  const second = { ...first, id: 'p2', batches: [{ lot: 'legado 2', qty: 3 }] };
+  const { app } = makeHarness({ products: [first, second], fixedNow, randomValues });
+  const ids = app.products().flatMap(item => item.batches.map(batch => batch.id));
+  assert.equal(ids[0], collidingId, 'IDs existentes permanecem intactos');
+  assert.ok(ids[1] && ids[1] !== collidingId, 'gerador tenta novamente quando uid colide');
+  assert.ok(ids[2]);
+  assert.equal(new Set(ids).size, ids.length, 'IDs novos são únicos entre produtos');
+});
+
+
+test('lotes com ID duplicado bloqueiam movimentação sem alterar estoque', () => {
+  const {app, alerts}=makeHarness();
+  const p=product([{id:'mesmo',lot:'A',qty:3},{id:'mesmo',lot:'B',qty:5}]);
+  app.setProducts([p]);
+  const before=JSON.stringify(app.products());
+  app.setMovementForm({reportValidity(){return true;},fields:{productId:'p1',qty:'1',type:'saída',batchId:'mesmo'}});
+  app.saveMovement();
+  assert.match(alerts.at(-1),/IDs de lote duplicados/);
+  assert.equal(JSON.stringify(app.products()),before);
 });

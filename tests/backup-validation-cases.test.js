@@ -57,10 +57,27 @@ test('exige ID de produto e rejeita IDs duplicados', () => {
   assert.throws(() => validateBackup(duplicate), /duplicado/);
 });
 
-test('rejeita referência de cliente que não existe', () => {
+test('restaura clientId órfão preservando a referência sem criar cliente fictício', () => {
   const data = backup();
-  data.products[0].clientId = 'missing-client';
-  assert.throws(() => validateBackup(data), /clientId não existe/);
+  data.products[0].clientId = 'deleted-client-42';
+  data.clients = [];
+  assert.equal(validateBackup(data), true);
+  const target = storage();
+  const restored = commitBackup(data, keys, defaults, 3, target);
+  assert.equal(restored.products[0].clientId, 'deleted-client-42');
+  assert.deepEqual(restored.clients, []);
+  assert.equal(JSON.parse(target.getItem('products'))[0].clientId, 'deleted-client-42');
+  assert.deepEqual(JSON.parse(target.getItem('clients')), []);
+});
+
+test('rejeita clientId órfão com tipo inválido sem escrever dados', () => {
+  const data = backup();
+  data.products[0].clientId = 42;
+  const target = storage();
+  target.setItem('sentinel', 'unchanged');
+  assert.throws(() => commitBackup(data, keys, defaults, 3, target), /clientId precisa ser texto/);
+  assert.equal(target.getItem('sentinel'), 'unchanged');
+  assert.equal(target.getItem('products'), null);
 });
 
 test('aceita referências órfãs em histórico preservado pelo próprio app', () => {
@@ -70,6 +87,53 @@ test('aceita referências órfãs em histórico preservado pelo próprio app', (
   data.requests.push({ id: 'r1', productId: 'produto-excluido', type: 'ajuste', operator: '', note: '', status: 'Pendente', at: '' });
   data.counts.push({ id: 'ct1', at: '', operator: '', items: [{ productId: 'produto-excluido', description: 'Snapshot', recorded: 2, counted: 1, difference: -1 }] });
   assert.equal(validateBackup(data), true);
+});
+
+test('backup recusa EAN malformado e qualquer duplicidade equivalente antes de gravar', () => {
+  for (const field of ['ean', 'masterEan']) {
+    for (const code of ['1234567', '123456789012345', '12A45678', '1234-678']) {
+      const data = backup();
+      data.products[0][field] = code;
+      const target = storage();
+      assert.throws(() => commitBackup(data, keys, defaults, 3, target), /EAN\/GTIN inválido/);
+      assert.equal(target.getItem('products'), null, 'invalid backups must not write storage');
+    }
+  }
+
+  const collisions = [
+    data => { data.products[0].ean = '12345678'; data.products[0].masterEan = '12 345678'; },
+    data => {
+      data.products[0].ean = '123456789012';
+      data.products.push({ ...data.products[0], id: 'p2', ean: '0123456789012', masterEan: '' });
+    },
+    data => {
+      data.products[0].ean = '12345678';
+      data.products.push({ ...data.products[0], id: 'p2', ean: '', masterEan: '12 345678' });
+    },
+  ];
+  for (const introduceCollision of collisions) {
+    const data = backup();
+    introduceCollision(data);
+    const target = storage();
+    assert.throws(() => commitBackup(data, keys, defaults, 3, target), /EAN duplicado/);
+    assert.equal(target.getItem('products'), null, 'duplicate backups must not write storage');
+  }
+});
+
+test('normalização compartilhada mantém equivalência UPC-A e EAN-13 usada pelo scanner', () => {
+  const { normalizeEan, validEan, eanKey, equivalentEan, prepareBackup } = require('../backup-security.js');
+  assert.equal(normalizeEan(' 0 1234\t56789012 '), '0123456789012');
+  assert.equal(validEan('0123456789012'), true);
+  assert.equal(eanKey('0123456789012'), '123456789012');
+  assert.equal(equivalentEan('0123456789012', '123456789012'), true);
+  assert.equal(equivalentEan('', ''), false);
+
+  const data = backup();
+  data.products[0].ean = ' 789 1234567890 ';
+  data.products[0].masterEan = ' 0 123456789012 ';
+  const prepared = prepareBackup(data, keys, defaults, 3);
+  assert.equal(prepared.products[0].ean, '7891234567890');
+  assert.equal(prepared.products[0].masterEan, '0123456789012');
 });
 
 test('rejeita inteiros fora do limite seguro e frações', () => {

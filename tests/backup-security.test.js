@@ -107,6 +107,31 @@ test('backup legado válido sem metadados mantém os defaults e recebe IDs de lo
   assert.match(restored.products[0].batches[0].id, /^legacy-batch-0-0$/);
 });
 
+test('ID legado evita colisão com lote explícito de outro produto e atribui IDs globais únicos', () => {
+  const legacy = exportedBackup();
+  delete legacy.products[0].batches[0].id;
+  legacy.products[0].batches.push({ lot: 'L-1B', qty: 0, expiry: '', location: '' });
+  legacy.products.push({
+    ...legacy.products[0], id: 'p-2', description: 'Outro produto', ean: '', masterEan: '',
+    batches: [{ id: 'legacy-batch-0-0', lot: 'L-2', qty: 1, expiry: '', location: '' }]
+  });
+  const restored = commitBackup(legacy, keys, defaults, 3, fakeStorage());
+  const ids = restored.products.flatMap(product => product.batches.map(batch => batch.id));
+  assert.equal(restored.products[0].batches[0].id, 'legacy-batch-0-0-1');
+  assert.equal(restored.products[0].batches[1].id, 'legacy-batch-0-1');
+  assert.equal(restored.products[1].batches[0].id, 'legacy-batch-0-0');
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+test('lotes explícitos com IDs repetidos entre produtos são recusados sem escrita', () => {
+  const data = exportedBackup();
+  data.products.push({ ...data.products[0], id: 'p-2', ean: '', masterEan: '', batches: [ { ...data.products[0].batches[0] } ] });
+  const storage = seedStorage();
+  const before = storage.snapshot();
+  assert.throws(() => commitBackup(data, keys, defaults, 3, storage), /duplicado/);
+  assert.deepEqual(storage.snapshot(), before);
+});
+
 test('falha de escrita recupera todos os valores persistidos já substituídos', () => {
   const base = seedStorage();
   const before = base.snapshot();

@@ -37,6 +37,27 @@
     }
   }
 
+  // Keep normalization and UPC-A/EAN-13 equivalence identical in the editor,
+  // scanner and backup validator. The app currently accepts 8–14 numeric digits
+  // without enforcing a check digit; preserve that existing compatibility.
+  function normalizeEan(value) {
+    return String(value ?? '').replace(/\s/g, '');
+  }
+
+  function validEan(value) {
+    return /^\d{8,14}$/.test(value);
+  }
+
+  function eanKey(value) {
+    const normalized = normalizeEan(value);
+    return normalized.length === 13 && normalized[0] === '0' ? normalized.slice(1) : normalized;
+  }
+
+  function equivalentEan(left, right) {
+    const leftKey = eanKey(left);
+    return !!leftKey && leftKey === eanKey(right);
+  }
+
   function requireString(record, key, path, optional = false) {
     const value = record[key];
     if (optional && (value === undefined || value === null)) return;
@@ -85,6 +106,7 @@
       throw new Error('Campo backup.metadata precisa ser um objeto.');
     }
 
+    const seenEans = new Map();
     data.products.forEach((product, index) => {
       const path = `backup.products[${index}]`;
       if (!isRecord(product)) throw new Error(`Produto inválido em ${path}.`);
@@ -93,6 +115,16 @@
       requireArray(product, 'batches', path);
       for (const key of ['category', 'unit', 'sku', 'ean', 'clientId', 'location', 'masterEan', 'notes']) {
         requireString(product, key, path, true);
+      }
+      for (const key of ['ean', 'masterEan']) {
+        const code = normalizeEan(product[key]);
+        if (!code) continue;
+        if (!validEan(code)) throw new Error(`EAN/GTIN inválido em ${path}.${key}.`);
+        const canonical = eanKey(code);
+        if (seenEans.has(canonical)) {
+          throw new Error(`EAN duplicado em ${path}.${key}; já consta em ${seenEans.get(canonical)}.`);
+        }
+        seenEans.set(canonical, `${path}.${key}`);
       }
       for (const key of ['minStock', 'masterQty']) requireNonNegativeInteger(product, key, path, true);
       ensureUnique(product.batches.filter(batch => isRecord(batch) && typeof batch.id === 'string' && batch.id), `${path}.batches`);
@@ -107,6 +139,9 @@
       });
     });
     ensureUnique(data.products, 'backup.products');
+    // Batch IDs are referenced by movement history and therefore share one global namespace.
+    ensureUnique(data.products.flatMap(product => product.batches)
+      .filter(batch => isRecord(batch) && typeof batch.id === 'string' && batch.id), 'backup.products.batches');
 
     data.clients.forEach((item, index) => {
       const path = `backup.clients[${index}]`;
@@ -125,13 +160,8 @@
     });
     ensureUnique(data.operators, 'backup.operators');
 
-    const clientIds = new Set(data.clients.map(client => client.id));
-    data.products.forEach((product, index) => {
-      const clientId = product.clientId;
-      if (typeof clientId === 'string' && clientId && !clientIds.has(clientId)) {
-        throw new Error(`Referência backup.products[${index}].clientId não existe em backup.clients.`);
-      }
-    });
+    // A product may retain a clientId after that client was deleted. Preserve this
+    // historical orphan reference verbatim; do not synthesize a client or clear it.
 
     data.movements.forEach((item, index) => {
       const path = `backup.movements[${index}]`;
@@ -188,17 +218,28 @@
       else prepared[key] = data[key] === undefined ? JSON.parse(JSON.stringify(defaults[key])) : JSON.parse(JSON.stringify(data[key]));
     }
     // Nulls in known optional fields are treated like omitted values; older exports may contain them.
+    // Reserve every supplied ID before generating any legacy ID so an early missing ID
+    // cannot take an ID that appears later in the backup (including another product).
+    const usedBatchIds = new Set(prepared.products.flatMap(product => product.batches)
+      .map(batch => batch.id).filter(id => typeof id === 'string' && id));
+    const allocateLegacyBatchId = (productIndex, batchIndex) => {
+      const base = `legacy-batch-${productIndex}-${batchIndex}`;
+      let candidate = base, suffix = 1;
+      while (usedBatchIds.has(candidate)) candidate = `${base}-${suffix++}`;
+      usedBatchIds.add(candidate);
+      return candidate;
+    };
     prepared.products = prepared.products.map((product, productIndex) => ({
       ...product,
       category: product.category ?? '',
       unit: product.unit || 'un.',
       minStock: Number.isSafeInteger(product.minStock) ? product.minStock : 0,
       masterQty: Number.isSafeInteger(product.masterQty) ? product.masterQty : 0,
-      sku: product.sku ?? '', ean: product.ean ?? '', clientId: product.clientId ?? '',
-      location: product.location ?? '', masterEan: product.masterEan ?? '', notes: product.notes ?? '',
+      sku: product.sku ?? '', ean: normalizeEan(product.ean), clientId: product.clientId ?? '',
+      location: product.location ?? '', masterEan: normalizeEan(product.masterEan), notes: product.notes ?? '',
       batches: product.batches.map((batch, batchIndex) => ({
         ...batch,
-        id: batch.id || `legacy-batch-${productIndex}-${batchIndex}`,
+        id: batch.id || allocateLegacyBatchId(productIndex, batchIndex),
         lot: batch.lot ?? '', expiry: batch.expiry ?? '', location: batch.location ?? ''
       }))
     }));
@@ -251,7 +292,7 @@
     return prepared;
   }
 
-  const api = { escapeHTML, validateBackup, prepareBackup, commitBackup };
+  const api = { escapeHTML, normalizeEan, validEan, eanKey, equivalentEan, validateBackup, prepareBackup, commitBackup };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.LuminaBackupSecurity = api;
 })(typeof globalThis !== 'undefined' ? globalThis : window);
