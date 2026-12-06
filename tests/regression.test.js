@@ -76,11 +76,12 @@ function makeHarness(options = {}) {
       lookup(...args) { return withStorageLock(() => lookup(...args)); },
       auditLookup(...args) { return withStorageLock(() => auditLookup(...args)); },
       withStorageLock,
-      openMovement, availableStock, movementRows, dashboard, today,
-      allocateByFefo, orderedBatchesByFefo, movementBatchOptions, movementBatchHint,
+      openMovement, total, movementRows, dashboard, today,
+      allocateByOrder, orderedBatches, movementBatchOptions, movementBatchHint,
       setProducts(products) { db.products = products; },
       setMovements(movements) { db.movements = movements; },
       products() { return db.products; },
+      movements() { return db.movements; },
       setProductForm(form) { document.querySelector = selector => selector === '#productForm' ? form : elements.get(selector) || null; },
       setMovementForm(form) { document.querySelector = selector => selector === '#movementForm' ? form : elements.get(selector) || null; },
       setCountInputs(inputs) { queryResults.set('.count-qty', inputs); },
@@ -118,6 +119,23 @@ function productForm(ean, masterEan = '') {
     querySelectorAll() { return []; },
   };
 }
+
+test('novo produto aceita estoque sem identificação de lote ou validade e gera histórico por ID', () => {
+  const { app, alerts } = makeHarness();
+  const form = productForm('12345678');
+  const values = { '.batch-lot': '', '.batch-qty': '5', '.batch-expiry': '', '.batch-location': '' };
+  form.querySelectorAll = selector => selector === '.batch-line' ? [{
+    dataset: { batchId: 'initial-batch' },
+    querySelector(name) { return { value: values[name] }; },
+  }] : [];
+  app.setProductForm(form);
+  app.saveProduct();
+  assert.equal(alerts.length, 0);
+  assert.equal(app.products()[0].batches[0].lot, '');
+  assert.equal(app.products()[0].batches[0].expiry, '');
+  assert.equal(app.products()[0].batches[0].qty, 5);
+  assert.equal(app.movements()[0].batchId, 'initial-batch');
+});
 
 test('EAN: salva EAN e master sem espaços e rejeita códigos malformados', () => {
   const { app, alerts } = makeHarness();
@@ -255,7 +273,7 @@ test('EAN: leitura aceita espaços em branco, mas rejeita tamanho e caracteres i
   assert.equal(app.applyScannedCode('1234abcd'), false);
 });
 
-test('consulta EAN e auditoria calculam saldo disponível excluindo vencidos', () => {
+test('consulta EAN e auditoria exibem saldo total incluindo vencidos e sem validade', () => {
   const { app } = makeHarness();
   const today = app.today();
   const batches = [
@@ -268,19 +286,19 @@ test('consulta EAN e auditoria calculam saldo disponível excluindo vencidos', (
   ];
   const p = product(batches);
   app.setProducts([p]);
-  assert.equal(app.availableStock(p), 10);
+  assert.equal(app.total(p), 13);
   app.lookup('12345678');
-  assert.match(app.element('#scanResult').innerHTML, /Saldo disponível: <b>10 unidades/);
+  assert.match(app.element('#scanResult').innerHTML, /Saldo total, incluindo todos os lotes: <b>13 unidades/);
   assert.match(app.element('#scanResult').innerHTML, /vencido · 4 un\./, 'expired lot detail remains visible');
   app.auditLookup('12 345678');
-  assert.match(app.element('#auditResult').innerHTML, />10 un\. disponíveis</);
+  assert.match(app.element('#auditResult').innerHTML, />13 un\. no estoque \(todos os lotes\)</);
 
   const expiredOnly = product([{ lot: 'antigo', qty: 9, expiry: shiftDate(today, -1) }]);
   app.setProducts([expiredOnly]);
   app.lookup('12345678');
-  assert.match(app.element('#scanResult').innerHTML, /Saldo disponível: <b>0 unidades/);
+  assert.match(app.element('#scanResult').innerHTML, /Saldo total, incluindo todos os lotes: <b>9 unidades/);
   app.auditLookup('12345678');
-  assert.match(app.element('#auditResult').innerHTML, />0 un\. disponíveis</);
+  assert.match(app.element('#auditResult').innerHTML, />9 un\. no estoque \(todos os lotes\)</);
 });
 
 test('histórico mostra sinal de ajustes sem alterar entradas e saídas', () => {
@@ -331,134 +349,128 @@ test('lotes com ID duplicado bloqueiam movimentação sem alterar estoque', () =
 });
 
 
-test('FEFO obrigatório: saída automática prioriza validade, aceita vence hoje, exclui vencido e deixa sem validade por último', () => {
+test('baixa automática segue a ordem cadastrada, inclui vencidos/sem validade e distribui sem saldo negativo', () => {
   const { app, alerts } = makeHarness();
   const today = app.today();
-  const batches = [
-    { id: 'no-date', lot: 'SEM', qty: 4, expiry: '' },
-    { id: 'future', lot: 'FUTURO', qty: 3, expiry: shiftDate(today, 3) },
-    { id: 'expired', lot: 'VENCIDO', qty: 9, expiry: shiftDate(today, -1) },
-    { id: 'today', lot: 'HOJE', qty: 2, expiry: today },
-  ];
-  app.setProducts([product(batches)]);
-  app.setMovementForm({ reportValidity() { return true; }, fields: { productId: 'p1', qty: '7', type: 'saída', batchId: '' } });
-  app.saveMovement();
-  assert.equal(alerts.length, 0);
-  assert.deepEqual(app.products()[0].batches.map(b => [b.id, b.qty]), [['no-date', 2], ['future', 0], ['expired', 9], ['today', 0]]);
-  assert.deepEqual(app.products()[0] && app.products()[0].batches.filter(b => b.qty < 4).map(b => b.lot), ['SEM', 'FUTURO', 'HOJE']);
-});
-
-test('FEFO empate é determinístico por identificação do lote, com validade mais próxima primeiro', () => {
-  const { app } = makeHarness();
-  const date = shiftDate(app.today(), 5);
-  const batches = [
-    { id: 'z-2', lot: 'Z', qty: 1, expiry: date },
-    { id: 'b-2', lot: 'B', qty: 1, expiry: date },
-    { id: 'a-2', lot: 'A', qty: 1, expiry: date },
-    { id: 'a-1', lot: 'A', qty: 1, expiry: date },
-    { id: 'no-date', lot: '0', qty: 1, expiry: '' },
-  ];
-  assert.deepEqual(Array.from(app.orderedBatchesByFefo(batches, true), b => b.id), ['a-1', 'a-2', 'b-2', 'z-2', 'no-date']);
-  assert.deepEqual(Array.from(app.allocateByFefo(batches, 3, true), x => x.batch.id), ['a-1', 'a-2', 'b-2']);
-});
-
-test('FEFO manual: bloqueia lote posterior, lote inexistente e quantidade acima do primeiro sem baixa alternativa', () => {
-  const today = new Date().toISOString().slice(0, 10);
-  const base = [
-    { id: 'first', lot: 'PRIMEIRO', qty: 2, expiry: shiftDate(today, 1) },
-    { id: 'second', lot: 'SEGUNDO', qty: 8, expiry: shiftDate(today, 8) },
+  app.setProducts([product([
+    { id: 'first', lot: '', qty: 2, expiry: '' },
     { id: 'expired', lot: 'VENCIDO', qty: 4, expiry: shiftDate(today, -1) },
-  ];
-  for (const scenario of [
-    { batchId: 'second', qty: '1', expected: /FEFO obrigatório.*PRIMEIRO/ },
-    { batchId: 'second', qty: '-1', type: 'ajuste', expected: /FEFO obrigatório.*PRIMEIRO/ },
-    { batchId: 'expired', qty: '1', expected: /vencido.*FEFO/i },
-    { batchId: 'inexistente', qty: '1', expected: /não pertence ao produto.*nenhuma seleção automática/i },
-    { batchId: 'first', qty: '3', expected: /maior que o saldo.*distribuir por FEFO/i },
-  ]) {
-    const { app, alerts } = makeHarness();
-    app.setProducts([product(JSON.parse(JSON.stringify(base)))]);
-    const before = JSON.stringify(app.products());
-    app.setMovementForm({ reportValidity() { return true; }, fields: { productId: 'p1', qty: scenario.qty, type: scenario.type || 'saída', batchId: scenario.batchId } });
-    app.saveMovement();
-    assert.match(alerts.at(-1), scenario.expected);
-    assert.equal(JSON.stringify(app.products()), before, 'rejected manual selection must leave every batch unchanged');
-  }
-
-  const { app, alerts } = makeHarness();
-  app.setProducts([product(JSON.parse(JSON.stringify(base)))]);
-  app.setMovementForm({ reportValidity() { return true; }, fields: { productId: 'p1', qty: '2', type: 'saída', batchId: 'first' } });
+    { id: 'later', lot: 'POSTERIOR', qty: 5, expiry: shiftDate(today, 20) },
+  ])]);
+  app.setMovementForm({ reportValidity() { return true; }, fields: { productId: 'p1', qty: '5', type: 'saída', batchId: '' } });
   app.saveMovement();
   assert.equal(alerts.length, 0);
-  assert.equal(app.products()[0].batches[0].qty, 0);
-  assert.equal(app.products()[0].batches[1].qty, 8);
+  assert.deepEqual(app.products()[0].batches.map(b => [b.id, b.qty]), [['first', 0], ['expired', 1], ['later', 5]]);
+  assert.deepEqual(app.products()[0].batches.map(b => b.qty).filter(q => q < 0), []);
 });
 
-test('FEFO UI explica distribuição automática e só permite selecionar primeiro lote elegível', () => {
+test('seleção manual permite qualquer lote existente sem fallback; ID inexistente e saldo insuficiente bloqueiam', () => {
+  const scenarios = [
+    { batchId: 'expired', qty: '2', ok: true },
+    { batchId: 'missing', qty: '1', expected: /não pertence ao produto.*nenhuma seleção automática/i },
+    { batchId: 'expired', qty: '9', expected: /Saldo insuficiente no lote selecionado/i },
+  ];
+  const today = new Date().toISOString().slice(0, 10);
+  for (const scenario of scenarios) {
+    const { app, alerts } = makeHarness();
+    app.setProducts([product([
+      { id: 'first', lot: 'PRIMEIRO', qty: 2, expiry: shiftDate(today, 5) },
+      { id: 'expired', lot: 'VENCIDO', qty: 4, expiry: shiftDate(today, -1) },
+    ])]);
+    const before = JSON.stringify(app.products());
+    app.setMovementForm({ reportValidity() { return true; }, fields: { productId: 'p1', qty: scenario.qty, type: 'saída', batchId: scenario.batchId } });
+    app.saveMovement();
+    if (scenario.ok) {
+      assert.equal(alerts.length, 0);
+      assert.deepEqual(app.products()[0].batches.map(b => b.qty), [2, 2]);
+    } else {
+      assert.match(alerts.at(-1), scenario.expected);
+      assert.equal(JSON.stringify(app.products()), before);
+    }
+  }
+});
+
+test('baixa manual e automática não ordenam pela validade e respeitam a ordem do array', () => {
+  const { app } = makeHarness();
+  const batches = [
+    { id: 'late', lot: 'VENCE DEPOIS', qty: 1, expiry: '2099-12-31' },
+    { id: 'early', lot: 'VENCE ANTES', qty: 1, expiry: '2020-01-01' },
+    { id: 'none', lot: '', qty: 1, expiry: '' },
+  ];
+  assert.deepEqual(Array.from(app.orderedBatches(batches), b => b.id), ['late', 'early', 'none']);
+  assert.deepEqual(Array.from(app.allocateByOrder(batches, 2), x => x.batch.id), ['late', 'early']);
+});
+
+test('UI mostra lotes vencidos e sem validade selecionáveis e explica ordem cadastrada', () => {
   const { app } = makeHarness();
   const today = app.today();
   app.setProducts([product([
     { id: 'expired', lot: 'VENCIDO', qty: 2, expiry: shiftDate(today, -1) },
     { id: 'later', lot: 'DEPOIS', qty: 4, expiry: shiftDate(today, 2) },
-    { id: 'bad-date', lot: 'DATA INVÁLIDA', qty: 1, expiry: '2026-99-99' },
-    { id: 'first', lot: 'PRIMEIRO', qty: 3, expiry: shiftDate(today, 1) },
+    { id: 'bad-date', lot: 'DATA LEGADA', qty: 1, expiry: '2026-99-99' },
+    { id: 'no-date', lot: '', qty: 3, expiry: '' },
   ])]);
   const options = app.movementBatchOptions(app.products()[0], 'saída');
-  assert.match(options, /Automático — distribuir por FEFO/);
-  assert.match(options, /PRIMEIRO.*primeiro FEFO/);
-  assert.match(options, /disabled>DEPOIS.*bloqueado pela ordem FEFO/);
-  assert.match(options, /disabled>VENCIDO.*bloqueado: vencido/);
-  assert.match(options, /disabled>DATA INVÁLIDA.*bloqueado: validade inválida/);
-  assert.match(app.movementBatchHint('saída'), /quantidade precisa caber nele.*vencidos não podem sair/i);
+  assert.match(options, /Sem seleção — automático por ordem cadastrada/);
+  for (const lot of ['VENCIDO', 'DEPOIS', 'DATA LEGADA', 'Sem identificação']) assert.match(options, new RegExp(lot));
+  assert.doesNotMatch(options, /disabled/);
+  assert.match(app.movementBatchHint('saída'), /ordem cadastrada.*Validade não restringe/i);
   app.openMovement('p1');
-  assert.match(app.element('#modalRoot').innerHTML, /saídas.*FEFO é obrigatório/i);
+  assert.match(app.element('#modalRoot').innerHTML, /Lote existente \(opcional\)/);
 });
 
-test('entrada e ajuste mantêm comportamento por lote selecionado', () => {
+test('entrada e ajuste positivo criam lote quando não há seleção, com lote e validade opcionais', () => {
   const { app, alerts } = makeHarness();
-  app.setProducts([product([{ id: 'batch', lot: 'L1', qty: 3, expiry: '' }])]);
-  app.setMovementForm({ reportValidity() { return true; }, fields: { productId: 'p1', qty: '2', type: 'entrada', batchId: 'batch' } });
+  app.setProducts([product([])]);
+  app.setMovementForm({ reportValidity() { return true; }, fields: { productId: 'p1', qty: '3', type: 'entrada', batchId: '', newLot: '', expiry: '' } });
   app.saveMovement();
   assert.equal(alerts.length, 0);
-  assert.equal(app.products()[0].batches[0].qty, 5);
+  assert.equal(app.products()[0].batches[0].lot, '');
+  assert.equal(app.products()[0].batches[0].expiry, '');
+  assert.equal(app.products()[0].batches[0].qty, 3);
 
-  app.setMovementForm({ reportValidity() { return true; }, fields: { productId: 'p1', qty: '-1', type: 'ajuste', batchId: 'batch' } });
+  app.setMovementForm({ reportValidity() { return true; }, fields: { productId: 'p1', qty: '2', type: 'ajuste', batchId: '', newLot: '', expiry: '' } });
   app.saveMovement();
   assert.equal(alerts.length, 0);
-  assert.equal(app.products()[0].batches[0].qty, 4);
+  assert.equal(app.products()[0].batches[0].lot, '');
+  assert.equal(app.products()[0].batches[0].expiry, '');
+  assert.deepEqual(app.products()[0].batches.map(batch => batch.qty), [3, 2]);
 });
 
-
-test('baixas por conferência seguem FEFO, excluem vencidos e bloqueiam se só houver saldo vencido', () => {
+test('baixa manual pode usar lote vencido ou validade legada inválida; baixa de ajuste segue array se automática', () => {
   const { app, alerts } = makeHarness();
-  const today = app.today();
   app.setProducts([product([
-    { id: 'expired', lot: 'VENCIDO', qty: 2, expiry: shiftDate(today, -1) },
-    { id: 'later', lot: 'DEPOIS', qty: 3, expiry: shiftDate(today, 5) },
-    { id: 'first', lot: 'PRIMEIRO', qty: 1, expiry: shiftDate(today, 1) },
-    { id: 'no-date', lot: 'SEM VALIDADE', qty: 2, expiry: '' },
+    { id: 'invalid-date', lot: 'LEGADO', qty: 3, expiry: 'not-a-date' },
+    { id: 'expired', lot: 'VENCIDO', qty: 2, expiry: '2000-01-01' },
+  ])]);
+  app.setMovementForm({ reportValidity() { return true; }, fields: { productId: 'p1', qty: '-4', type: 'ajuste', batchId: '' } });
+  app.saveMovement();
+  assert.equal(alerts.length, 0);
+  assert.deepEqual(app.products()[0].batches.map(b => b.qty), [0, 1]);
+});
+
+test('baixas por conferência incluem saldo vencido e seguem ordem cadastrada', () => {
+  const { app, alerts } = makeHarness();
+  app.setProducts([product([
+    { id: 'expired', lot: 'VENCIDO', qty: 2, expiry: '2000-01-01' },
+    { id: 'later', lot: 'SEM VALIDADE', qty: 3, expiry: '' },
+    { id: 'last', lot: 'POSTERIOR', qty: 3, expiry: '2099-01-01' },
   ])]);
   app.setCountInputs([{ dataset: { id: 'p1' }, value: '4' }]);
   app.saveCount();
   assert.equal(alerts.length, 0);
-  assert.deepEqual(app.products()[0].batches.map(b => [b.id, b.qty]), [['expired', 2], ['later', 0], ['first', 0], ['no-date', 2]]);
-
-  const blocked = makeHarness();
-  blocked.app.setProducts([product([{ id: 'expired', lot: 'VENCIDO', qty: 3, expiry: shiftDate(today, -1) }])]);
-  blocked.app.setCountInputs([{ dataset: { id: 'p1' }, value: '2' }]);
-  const before = JSON.stringify(blocked.app.products());
-  blocked.app.saveCount();
-  assert.match(blocked.alerts.at(-1), /FEFO.*disponível.*sem vencidos/i);
-  assert.equal(JSON.stringify(blocked.app.products()), before);
+  assert.deepEqual(app.products()[0].batches.map(b => b.qty), [0, 1, 3]);
+  assert.equal(app.products()[0].batches.reduce((sum, b) => sum + b.qty, 0), 4);
 });
-test('interface bloqueia saída em validade legada inválida sem alterar lote', () => {
+
+test('baixa negativa de lote selecionado não reduz outro lote silenciosamente', () => {
   const { app, alerts } = makeHarness();
-  const p = product([{ id: 'b1', lot: 'L1', qty: 5, expiry: 'not-a-date' }]);
-  app.setProducts([p]);
-  app.setMovementForm({ reportValidity() { return true; }, fields: { productId: 'p1', qty: '1', type: 'saída', batchId: '' } });
+  app.setProducts([product([{ id: 'small', lot: 'PEQUENO', qty: 1, expiry: '' }, { id: 'large', lot: 'MAIOR', qty: 8, expiry: '' }])]);
+  const before = JSON.stringify(app.products());
+  app.setMovementForm({ reportValidity() { return true; }, fields: { productId: 'p1', qty: '-2', type: 'ajuste', batchId: 'small' } });
   app.saveMovement();
-  assert.match(alerts.at(-1), /Validade inválida armazenada/);
-  assert.equal(app.products()[0].batches[0].qty, 5);
+  assert.match(alerts.at(-1), /Saldo insuficiente no lote selecionado/);
+  assert.equal(JSON.stringify(app.products()), before);
 });
 
 test('interface bloqueia saída e ajuste sobre quantidade textual corrompida sem coerção/concatenação', () => {
@@ -484,6 +496,42 @@ test('interface não transforma silenciosamente quantidade textual legada ao sal
   assert.equal(JSON.stringify(app.products()), before);
 });
 
+
+test('edição limpa validade legada inválida sem alterar lote/quantidade e ainda rejeita validade inválida preenchida', () => {
+  function editLegacyExpiry(expiry) {
+    const harness = makeHarness();
+    const legacyProduct = product([{ id: 'legacy-batch', lot: 'L-LEGADO', qty: 7, expiry: '2024-02-30', location: 'A-01' }]);
+    harness.app.setProducts([legacyProduct]);
+    const values = {
+      '.batch-lot': { value: 'L-LEGADO', trim() { return this.value.trim(); } },
+      '.batch-qty': { value: '7' },
+      '.batch-expiry': { value: expiry },
+      '.batch-location': { value: 'A-01', trim() { return this.value.trim(); } },
+    };
+    harness.app.setProductForm({
+      dataset: { id: 'p1' },
+      fields: { description: 'Produto de teste', category: '', unit: 'un.', minStock: '0', sku: 'SKU-1', ean: '12345678', clientId: '', location: '', masterEan: '', masterQty: '0', notes: '' },
+      reportValidity() { return true; },
+      querySelectorAll(selector) { return selector === '.batch-line' ? [{ dataset: { batchId: 'legacy-batch' }, querySelector(name) { return values[name]; } }] : []; },
+    });
+    return harness;
+  }
+
+  const cleared = editLegacyExpiry('');
+  cleared.app.saveProduct();
+  assert.equal(cleared.alerts.length, 0);
+  assert.equal(cleared.app.products()[0].id, 'p1');
+  assert.equal(cleared.app.products()[0].batches[0].id, 'legacy-batch');
+  assert.equal(cleared.app.products()[0].batches[0].qty, 7);
+  assert.equal(cleared.app.products()[0].batches[0].expiry, '');
+  assert.equal(cleared.app.movements().length, 0);
+
+  const invalid = editLegacyExpiry('2026-02-30');
+  const before = JSON.stringify(invalid.app.products());
+  invalid.app.saveProduct();
+  assert.match(invalid.alerts.at(-1), /Validade inválida/);
+  assert.equal(JSON.stringify(invalid.app.products()), before);
+});
 
 test('interface recusa validade digitada fora do calendário real', () => {
   const { app, alerts } = makeHarness();
@@ -543,11 +591,11 @@ test('Web Locks serializa gravações concorrentes e a segunda aba falha fechada
   assert.equal(JSON.parse(sharedStorage.get('lumina_audit')).length, 1, 'only the first operation adds an audit event');
 });
 
-test('operações FEFO sobrepostas em duas abas não duplicam a baixa nem sobrescrevem o histórico', async () => {
+test('baixas sobrepostas em duas abas não duplicam o movimento nem sobrescrevem o histórico', async () => {
   let tail = Promise.resolve();
   const locks = { request(_name, _options, callback) { const result = tail.then(callback); tail = result.then(() => undefined, () => undefined); return result; } };
   const sharedStorage = new Map();
-  const seed = [product([{ id: 'b-fefo', lot: 'Lote A', qty: 10, expiry: '' }])];
+  const seed = [product([{ id: 'b-existing', lot: 'Lote A', qty: 10, expiry: '' }])];
   const first = makeHarness({ storage: sharedStorage, locks, products: seed });
   const second = makeHarness({ storage: sharedStorage, locks });
   const form = () => ({ reportValidity() { return true; }, fields: { productId: 'p1', qty: '6', type: 'saída', batchId: '' } });
@@ -559,7 +607,7 @@ test('operações FEFO sobrepostas em duas abas não duplicam a baixa nem sobres
   const savedProducts = JSON.parse(sharedStorage.get('lumina_products'));
   const savedMovements = JSON.parse(sharedStorage.get('lumina_movements'));
   const savedAudit = JSON.parse(sharedStorage.get('lumina_audit'));
-  assert.equal(savedProducts[0].batches[0].qty, 4, 'only one 6-unit FEFO allocation commits');
+  assert.equal(savedProducts[0].batches[0].qty, 4, 'only one 6-unit allocation commits');
   assert.equal(savedMovements.length, 1, 'the rejected stale operation leaves no movement');
   assert.equal(savedAudit.length, 1, 'the rejected stale operation leaves no audit entry');
   assert.match(second.alerts[0], /alterados em outra aba|Recarregue.*backup/i);
@@ -575,7 +623,7 @@ test('sem Web Locks nenhuma escrita é tentada', () => {
 });
 
 
-test('edição não permite baixar nem remover lote com saldo fora do FEFO', () => {
+test('edição não permite baixar nem remover lote com saldo registrado', () => {
   for (const remove of [false, true]) {
     const batches=[{id:'early',lot:'E',qty:3,expiry:'2099-01-01',location:''},{id:'late',lot:'L',qty:4,expiry:'2099-02-01',location:''}];
     const h=makeHarness({products:[product(batches)]});
