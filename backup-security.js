@@ -48,6 +48,18 @@
     return /^\d{8,14}$/.test(value);
   }
 
+  function validExpiry(value) {
+    if (value === undefined || value === null || value === '') return true;
+    if (typeof value !== 'string') return false;
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+    if (!match) return false;
+    const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+    if (year < 1 || month < 1 || month > 12) return false;
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    return day >= 1 && day <= days[month - 1];
+  }
+
   function eanKey(value) {
     const normalized = normalizeEan(value);
     return normalized.length === 13 && normalized[0] === '0' ? normalized.slice(1) : normalized;
@@ -133,6 +145,9 @@
         if (!isRecord(batch)) throw new Error(`Lote inválido em ${batchPath}.`);
         requireNonNegativeInteger(batch, 'qty', batchPath);
         for (const key of ['id', 'lot', 'expiry', 'location']) requireString(batch, key, batchPath, true);
+        if (batch.expiry !== undefined && batch.expiry !== null && !validExpiry(batch.expiry)) {
+          throw new Error(`Validade inválida em ${batchPath}.expiry; use YYYY-MM-DD válido ou deixe vazio.`);
+        }
         if (batch.id !== undefined && batch.id !== null && !batch.id.trim()) {
           throw new Error(`Campo ${batchPath}.id não pode ficar vazio.`);
         }
@@ -275,13 +290,15 @@
     const written = [];
     try {
       for (const key of keys) {
-        storage.setItem(key, JSON.stringify(prepared[key]));
-        written.push(key);
+        const value = JSON.stringify(prepared[key]);
+        storage.setItem(key, value);
+        written.push({key, value});
       }
     } catch (error) {
       let rollbackFailed = false;
-      for (const key of written.reverse()) {
+      for (const {key, value} of written.reverse()) {
         try {
+          if (storage.getItem(key) !== value) { rollbackFailed = true; continue; }
           if (before[key] === null) storage.removeItem(key);
           else storage.setItem(key, before[key]);
         } catch (_) { rollbackFailed = true; }
@@ -292,7 +309,7 @@
     return prepared;
   }
 
-  const api = { escapeHTML, normalizeEan, validEan, eanKey, equivalentEan, validateBackup, prepareBackup, commitBackup };
+  const api = { escapeHTML, normalizeEan, validEan, validExpiry, eanKey, equivalentEan, validateBackup, prepareBackup, commitBackup };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.LuminaBackupSecurity = api;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

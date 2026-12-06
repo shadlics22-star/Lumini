@@ -156,3 +156,11 @@ test('falha ao ler armazenamento impede escrita parcial', () => {
   assert.throws(() => commitBackup(exportedBackup(), keys, defaults, 3, storage), /storage unavailable/);
   assert.deepEqual(base.snapshot(), before);
 });
+
+
+test('rollback de backup não sobrescreve alteração externa e avisa que recuperação falhou', () => {
+  const base=seedStorage(), external='alteração externa preservada';
+  const storage={getItem:key=>base.getItem(key),removeItem:key=>base.removeItem(key),setItem(key,value){if(key==='movements'){base.setItem('products',external);throw new Error('falha simulada');}base.setItem(key,value);}};
+  assert.throws(()=>commitBackup(exportedBackup(),keys,defaults,3,storage),/recuperação automática do armazenamento também falhou/);
+  assert.equal(base.getItem('products'),external);
+});

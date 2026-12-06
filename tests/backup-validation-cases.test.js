@@ -159,3 +159,19 @@ test('aceita lote legado sem ID, mas recusa referência obrigatória nula e obje
   poisoned.audit.push(withForbiddenKey);
   assert.throws(() => validateBackup(poisoned), /não permitido/);
 });
+
+
+test('validade no backup aceita apenas data real YYYY-MM-DD ou vazia e rejeita antes de gravar', () => {
+  const { validExpiry } = require('../backup-security.js');
+  for (const valid of ['', '2024-02-29', '2026-12-06']) assert.equal(validExpiry(valid), true, valid);
+  for (const invalid of ['not-a-date', '2026-02-30', '2025-02-29', '2026-2-06', '2026-12-06T00:00:00Z', '06/12/2026']) {
+    assert.equal(validExpiry(invalid), false, invalid);
+    const data = backup();
+    data.products[0].batches[0].expiry = invalid;
+    const target = storage();
+    target.setItem('sentinel', 'unchanged');
+    assert.throws(() => commitBackup(data, keys, defaults, 3, target), /Validade inválida/);
+    assert.equal(target.getItem('sentinel'), 'unchanged');
+    assert.equal(target.getItem('products'), null, 'invalid backup must not write any data');
+  }
+});

@@ -1,0 +1,7 @@
+# Concorrência de gravação local
+
+As gravações mutáveis (cadastro, movimentação, conferência, solicitação, auditoria, migração e restauração/limpeza) passam por Web Locks (`navigator.locks`) sob o lock `lumina-localstorage-write-v1`. A aba mantém um snapshot das chaves do Lumina e compara o armazenamento sob o lock antes de iniciar a mutação; também valida entre gravações multichave. Divergência, erro ao ler ou ausência de Web Locks bloqueiam a operação sem iniciar gravações e orientam recarregar/exportar um backup. `storage` events atualizam a detecção de alterações feitas por outra aba.
+
+O snapshot sozinho não é compare-and-swap e não oferece atomicidade. A serialização cobre abas/origens cooperantes no mesmo navegador que usam esse lock. Escritores externos ou código antigo que ignore Web Locks ainda podem escrever entre verificações; `localStorage` não tem transação. Em falha parcial, o rollback só restaura chaves cujo valor ainda é exatamente o valor escrito pela operação, para não sobrescrever valor diferente de outra origem; rollback é best-effort, não uma transação durável. Para concorrência multi-dispositivo ou garantias transacionais, é necessário backend/IndexedDB com transações ou protocolo de coordenação compartilhado.
+
+Validação: regressões Node testam conflito sequencial, serialização por lock entre abas simuladas e bloqueio fail-closed sem Web Locks. A execução Chromium real deve confirmar suporte/contexto seguro e comportamento E2E; os testes simulados não provam escalonamento/semântica de todos os navegadores.

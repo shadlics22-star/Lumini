@@ -1,0 +1,93 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Lumina FEFO/lock E2E</title>
+<pre id="result">E2E_RESULT: RUNNING</pre>
+<div id="frames"></div>
+<script>
+(async () => {
+  const output = document.querySelector('#result');
+  const mode = new URLSearchParams(location.search).get('mode');
+  const ymd = offset => {
+    const date = new Date(); date.setDate(date.getDate() + offset);
+    return `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`;
+  };
+  const batches = mode === 'fefo'
+    ? [{id:'near',lot:'NEAR',qty:3,expiry:ymd(2)},{id:'later',lot:'LATER',qty:5,expiry:ymd(8)}]
+    : [{id:'shared',lot:'SHARED',qty:10,expiry:''}];
+  const keys = {
+    lumina_products: [{id:'p1',description:'E2E product',sku:'E2E',ean:'12345678',masterEan:'',masterQty:0,clientId:'',location:'A',unit:'un.',minStock:0,batches}],
+    lumina_movements: [], lumina_clients: [], lumina_operators: [],
+    lumina_settings: {operator:''}, lumina_requests: [], lumina_audit: [], lumina_counts: [],
+    lumina_metadata: {version:3}
+  };
+  try {
+    if (!['fefo','concurrency'].includes(mode)) throw new Error(`Unknown mode: ${mode}`);
+    localStorage.clear();
+    for (const [key,value] of Object.entries(keys)) localStorage.setItem(key, JSON.stringify(value));
+    const count = mode === 'concurrency' ? 2 : 1;
+    const frames = Array.from({length:count}, (_,i) => {
+      const frame = document.createElement('iframe');
+      frame.src = `../index.html?e2e=${mode}-${i}`;
+      document.querySelector('#frames').appendChild(frame);
+      return frame;
+    });
+    await Promise.all(frames.map(frame => new Promise((resolve,reject) => {
+      const timer = setTimeout(() => reject(new Error('app iframe load timeout')), 6000);
+      frame.onload = () => { clearTimeout(timer); resolve(); };
+    })));
+    const windows = frames.map(frame => frame.contentWindow);
+    for (const win of windows) { win.__e2eAlerts=[]; win.alert = message => win.__e2eAlerts.push(String(message)); }
+    const prepare = win => {
+      const doc = win.document;
+      doc.querySelector('[data-action="new-movement"]').click();
+      const form = doc.querySelector('#movementForm');
+      form.elements.productId.value = 'p1';
+      form.elements.productId.dispatchEvent(new Event('change',{bubbles:true}));
+      form.elements.type.value = 'saída';
+      form.elements.type.dispatchEvent(new Event('change',{bubbles:true}));
+      form.elements.qty.value = mode === 'fefo' ? '4' : '6';
+      return form;
+    };
+    const lockBarrier = async () => {
+      await navigator.locks.request('lumina-localstorage-write-v1',{mode:'exclusive'},()=>{});
+      await new Promise(resolve=>setTimeout(resolve,100));
+    };
+    if (mode === 'fefo') {
+      const form = prepare(windows[0]);
+      const laterOption = [...form.elements.batchId.options].find(option => option.value === 'later');
+      if (!laterOption) throw new Error('later batch option missing');
+      laterOption.disabled = false; // Bypass the UI guard to verify saveMovement also enforces FEFO.
+      form.elements.batchId.value = 'later';
+      if (form.elements.batchId.value !== 'later') throw new Error('could not set manual later batch for defensive check');
+      form.querySelector('[data-action="save-movement"]')?.click();
+      // The save button is rendered in the modal footer, outside the form.
+      if (!windows[0].__e2eAlerts.length) windows[0].document.querySelector('[data-action="save-movement"]').click();
+      await lockBarrier();
+      const afterBlocked = JSON.parse(localStorage.getItem('lumina_products'))[0].batches;
+      if (afterBlocked[0].qty !== 3 || afterBlocked[1].qty !== 5) throw new Error(`manual later-batch selection changed stock: ${JSON.stringify(afterBlocked)} alerts=${JSON.stringify(windows[0].__e2eAlerts)}`);
+      if (!/FEFO obrigatório/i.test(windows[0].__e2eAlerts[0]||'')) throw new Error('manual later-batch selection was not blocked');
+      form.elements.batchId.value = '';
+      windows[0].document.querySelector('[data-action="save-movement"]').click();
+      await lockBarrier();
+      const saved = JSON.parse(localStorage.getItem('lumina_products'))[0].batches;
+      const history = JSON.parse(localStorage.getItem('lumina_movements'));
+      if (saved[0].qty !== 0 || saved[1].qty !== 4) throw new Error(`automatic FEFO allocation mismatch: ${JSON.stringify(saved)}`);
+      if (history.length !== 2 || history[0].lot !== 'NEAR' || history[1].lot !== 'LATER') throw new Error(`movement history does not follow FEFO: ${JSON.stringify(history)}`);
+      output.textContent = 'E2E_RESULT: PASS FEFO manual block + automatic order';
+    } else {
+      const forms = windows.map(prepare);
+      // Both submits queue against the same starting snapshot before the first lock is released.
+      windows.forEach(win => win.document.querySelector('[data-action="save-movement"]').click());
+      await lockBarrier();
+      const saved = JSON.parse(localStorage.getItem('lumina_products'))[0].batches[0].qty;
+      const history = JSON.parse(localStorage.getItem('lumina_movements'));
+      const audit = JSON.parse(localStorage.getItem('lumina_audit'));
+      if (saved !== 4 || history.length !== 1 || audit.length !== 1) throw new Error(`concurrent operation was not serialized/fail-closed (qty=${saved}, moves=${history.length}, audit=${audit.length})`);
+      if (!windows.some(win => win.__e2eAlerts.some(message => /alterados em outra aba|Recarregue.*backup/i.test(message)))) throw new Error('stale concurrent tab did not report blocked write');
+      output.textContent = 'E2E_RESULT: PASS concurrent FEFO write preserves single stock/history update';
+    }
+  } catch (error) {
+    output.textContent = `E2E_RESULT: FAIL ${error && error.stack || error}`;
+  }
+})();
+</script>
